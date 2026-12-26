@@ -150,7 +150,7 @@ also hold `off`, which describes them, so that a client can offer to turn them o
 | `nodes` | Those nodes, in the form of `workflow`, with their links as if everything were on |
 | `links` | Inputs of nodes in `workflow` that lead to one of them once everything is on |
 | `values` | What an input holds itself, for when nothing comes in through its link |
-| `ports` | Inputs and outputs of what is bypassed, in the order of the web page, as `[type, link]`. For an output, `link` is how others refer to it |
+| `ports` | Inputs and outputs of each of them, in the order of the web page, as `[type, link]`. For an output, `link` is how others refer to it |
 
 `workflow` with `nodes` and `links` put in is the graph with everything on. To run it with some of it off, follow each link
 into a part that is off, by the outermost of its ids that is off. A muted part gives nothing: the input falls back to
@@ -162,8 +162,20 @@ that fits both. Go on from there. Never run a node of `nodes` that is off.
 innermost group around it, and a subgraph with its own id.
 
 ```json
-"groups": [{ "id": "group-1", "title": "Upscale", "node_ids": ["8", "10"], "color": "#3f789e" }]
+"groups": [
+  { "id": "group-1", "title": "Upscale", "node_ids": ["8", "10"], "color": "#3f789e" },
+  { "id": "group-2", "title": "Finish", "node_ids": ["12"], "all_node_ids": ["8", "10", "12"] }
+],
+"group_switches": [{ "mode": "bypass", "group_ids": ["group-1", "group-2"], "limit": "max one" }]
 ```
+
+`all_node_ids` is there when a group has other groups in it: every node that stands in its box, also those that are listed
+with an inner group. `node_ids` can be empty then. These are the nodes that the web page turns on or off with the group.
+
+`group_switches` tells what the Fast Groups Muter and Bypasser nodes of [rgthree-comfy](https://github.com/rgthree/rgthree-comfy)
+are set to, one entry for each node. `mode` is how it turns a group off, and `group_ids` are the groups that match its
+title and color filter. With the `limit` `max one`, turning a group on turns the others of the entry off. `always one` also
+keeps the last one on. Both fields are optional.
 
 First request ~5–15s (cold start). Subsequent ~1–2s.
 
@@ -210,7 +222,7 @@ First request takes ~5–15s (browser cold start). Subsequent requests ~1–2s.
 - Report the "control after generate" setting of every seed in the optional `seed_control` field
 - Report texts with `{a|b}` choices, dates and `%node.input%` names as they were written, in the optional `source_text` field. `workflow` holds one pick, so clients repeated it in every run
 - Report nodes that are muted or bypassed in the optional `off` field, so that clients can turn them on. `workflow` stays without them
-- Report the groups of the web page in the optional `groups` field
+- Report the groups of the web page in the optional `groups` field, and the settings of Fast Groups Muter and Bypasser nodes in `group_switches`
 - Report the `converter` revision with the list of workflows, so that clients know when to convert a workflow again
 - Report disk capacity over `/cpe/system/storage`
 

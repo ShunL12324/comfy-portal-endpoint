@@ -12,7 +12,7 @@ logger = get_logger()
 # Raise this whenever the same workflow file converts to something else than before. Clients that
 # keep converted workflows compare it with the number they stored and convert them again once.
 # 1 (never reported): up to v1.2.1. 2: Use Everywhere links, seed_control,
-# source_text, off and groups.
+# source_text, off, groups and group_switches.
 CONVERTER = 2
 
 # Runs inside the ComfyUI page. Converts a workflow and reads what the web app would do to every
@@ -271,7 +271,6 @@ CONVERT_JS = r"""async (workflowData) => {
             full = await withBroadcastLinks((await window.app.graphToPrompt()).output);
             const places = new Map(all.map(n => [n.id, n]));
             for (const { id, node, path } of units) {
-                if (modes[id] !== 'bypass') continue;
                 off.ports[id] = {
                     inputs: (node.inputs || []).map((input, i) => [String(input.type ?? '*'),
                         node.subgraph ? sourceOf(path, i)
@@ -316,12 +315,19 @@ CONVERT_JS = r"""async (workflowData) => {
         return off;
     };
 
-    // The groups of the web page. A node is listed in the innermost one; a subgraph with its own id.
+    // The groups of the web page. A node is listed in the innermost one; a subgraph with its own id. `all` tells which
+    // nodes stand in the box, when groups inside it have some of them.
     const readGroups = (ids) => {
         const found = [];
+        const pen = document.createElement('canvas').getContext('2d');
+        const idOf = new Map();
         const isUsed = (id) => ids.some(other => other === id || other.startsWith(id + ':'));
         const read = (graph, prefix) => {
             const groups = [...(graph?._groups || graph?.groups || [])];
+            // The page measures a node when it draws it, so nodes of a subgraph nobody opened have no place yet.
+            for (const node of groups.length ? graph._nodes || [] : []) {
+                if (node.boundingRect?.[2] === 0) node.updateArea?.(pen);
+            }
             for (const group of groups) group.recomputeInsideNodes?.();
             const area = (group) => (group.size?.[0] ?? 0) * (group.size?.[1] ?? 0);
             const nodesOf = new Map(groups.map(g => [g, [...(g._nodes || g.nodes || [])]]));
@@ -330,25 +336,58 @@ CONVERT_JS = r"""async (workflowData) => {
                 for (const node of nodesOf.get(group)) if (!owner.has(node)) owner.set(node, group);
             }
             groups.forEach((group, index) => {
-                const members = nodesOf.get(group).filter(n => owner.get(n) === group)
-                    .map(n => [...prefix, n.id].join(':')).filter(isUsed);
+                const name = (n) => [...prefix, n.id].join(':');
+                const members = nodesOf.get(group).filter(n => owner.get(n) === group).map(name).filter(isUsed);
+                const all = nodesOf.get(group).map(name).filter(isUsed);
                 const title = String(group.title ?? '').trim();
-                if (!members.length || !title) return;
+                if (!all.length || !title) return;
                 const entry = { id: [...prefix, 'group-' + (group.id > 0 ? group.id : 'n' + index)].join(':'), title, node_ids: members };
+                if (all.length > members.length) entry.all_node_ids = all;
                 if (typeof group.color === 'string' && group.color) entry.color = group.color;
                 found.push(entry);
+                idOf.set(entry.id, { group, graph });
             });
             for (const node of graph?._nodes || graph?.nodes || []) {
                 if (node.subgraph) read(node.subgraph, [...prefix, node.id]);
             }
         };
         read(window.app.graph, []);
+        return { groups: found, places: idOf };
+    };
+
+    // Nodes that turn whole groups on and off: how they turn one off, which groups they list, and how many may be on.
+    const readGroupSwitches = (places) => {
+        const hex = (color) => {
+            const text = String(color).trim().toLowerCase();
+            const plain = (window.LGraphCanvas?.node_colors?.[text]?.groupcolor ?? text).replace('#', '').toLowerCase();
+            return plain.length === 3 ? [...plain].map(c => c + c).join('') : plain;
+        };
+        const found = [];
+        const seen = new Set();
+        for (const { node } of everyNode(window.app.graph)) {
+            const kind = /^Fast Groups (Muter|Bypasser) \(rgthree\)$/.exec(node.type)?.[1];
+            if (!kind || seen.has(node)) continue;
+            seen.add(node);
+            const { matchColors, matchTitle, showAllGraphs, toggleRestriction } = node.properties ?? {};
+            const colors = String(matchColors ?? '').split(',').filter(c => c.trim()).map(hex);
+            const wanted = String(matchTitle ?? '').trim();
+            let title = null;
+            try { if (wanted) title = new RegExp(wanted, 'i'); } catch (e) { continue; }
+            const ids = [...places].filter(([, { group, graph }]) =>
+                (!colors.length || (group.color && colors.includes(hex(group.color))))
+                && (!title || title.test(group.title))
+                && (showAllGraphs !== false || !node.graph || node.graph === graph)).map(([id]) => id);
+            if (!ids.length) continue;
+            const entry = { mode: kind === 'Muter' ? 'mute' : 'bypass', group_ids: ids };
+            if (['max one', 'always one'].includes(toggleRestriction)) entry.limit = toggleRestriction;
+            found.push(entry);
+        }
         return found;
     };
 
     try {
         let output;
-        let seedControl = {}, sourceText = {}, off = null, groups = [];
+        let seedControl = {}, sourceText = {}, off = null, groups = [], groupSwitches = [];
         if (window.app?.loadGraphData && window.app?.graphToPrompt) {
             await window.app.loadGraphData(workflowData);
             try { remember(window.app.graph); } catch (e) { /* the values are read later then */ }
@@ -372,7 +411,9 @@ CONVERT_JS = r"""async (workflowData) => {
                 console.warn('[comfy-portal-endpoint] Nodes that are off are left out:', e);
             }
             try {
-                groups = readGroups([...Object.keys(output), ...Object.keys(off?.nodes ?? {})]);
+                const read = readGroups([...Object.keys(output), ...Object.keys(off?.nodes ?? {})]);
+                groups = read.groups;
+                groupSwitches = readGroupSwitches(read.places);
             } catch (e) {
                 console.warn('[comfy-portal-endpoint] Groups are left out:', e);
             }
@@ -399,7 +440,8 @@ CONVERT_JS = r"""async (workflowData) => {
             };
         }
 
-        return { success: true, workflow: output, seed_control: seedControl, source_text: sourceText, off, groups };
+        return { success: true, workflow: output, seed_control: seedControl, source_text: sourceText, off, groups,
+                 group_switches: groupSwitches };
     } catch (e) {
         return { success: false, error: e.message || String(e) };
     }
@@ -701,7 +743,7 @@ class HeadlessBrowserManager:
 
         Returns:
             ``{"workflow": …}`` in API format, plus the optional ``seed_control``,
-            ``source_text``, ``off`` and ``groups`` (see the README).
+            ``source_text``, ``off``, ``groups`` and ``group_switches`` (see the README).
 
         Raises:
             RuntimeError: If browser is not available or conversion fails.
@@ -787,7 +829,7 @@ class HeadlessBrowserManager:
 
         data = {"workflow": result["workflow"]}
         # Optional: left out when there is nothing to say, so callers must not depend on it.
-        for key in ("seed_control", "source_text", "off", "groups"):
+        for key in ("seed_control", "source_text", "off", "groups", "group_switches"):
             if result.get(key):
                 data[key] = result[key]
         return data
