@@ -11,12 +11,12 @@ logger = get_logger()
 
 # Raise this whenever the same workflow file converts to something else than before. Clients that
 # keep converted workflows compare it with the number they stored and convert them again once.
-# 1 (never reported): up to v1.2.1. 2: Use Everywhere links and seed_control.
+# 1 (never reported): up to v1.2.1. 2: Use Everywhere links, seed_control and source_text.
 CONVERTER = 2
 
 # Runs inside the ComfyUI page. Converts a workflow and reads what the web app would do to every
 # seed after a run. Nothing in here may turn a workflow that used to convert into a failure.
-CONVERT_JS = """async (workflowData) => {
+CONVERT_JS = r"""async (workflowData) => {
     const MODES = ['fixed', 'increment', 'decrement', 'randomize'];
 
     // "Use Everywhere" adds its broadcast links only while the web app queues a run, so a plain
@@ -36,13 +36,13 @@ CONVERT_JS = """async (workflowData) => {
         }
     };
 
-    // The value of every seed as it was saved. Some extensions replace -1 while the graph is converted.
+    // The value of every widget as it was saved. The conversion picks words, fills in dates and replaces -1.
     const saved = new Map();
     const remember = (graph, seen = new Set()) => {
         if (!graph || seen.has(graph)) return;
         seen.add(graph);
         for (const node of graph._nodes || graph.nodes || []) {
-            for (const widget of node.widgets || []) if (isSeed(widget.name)) saved.set(widget, widget.value);
+            for (const widget of node.widgets || []) saved.set(widget, widget.value);
             remember(node.subgraph, seen);
         }
     };
@@ -53,52 +53,111 @@ CONVERT_JS = """async (workflowData) => {
     const widgetMode = (node, widget) =>
         widget?.linkedWidgets?.find(linked => MODES.includes(linked?.value) && node.widgets?.includes(linked))?.value;
 
+    // Finds the widgets that set an input: the one that holds the value first, then the one it was made for.
     // `path` holds the node and the subgraph nodes around it, the outermost first.
-    const modeOf = (path, key) => {
+    const widgetsOf = (path, key) => {
         const { node, graph } = path[path.length - 1];
         const index = (node.inputs || []).findIndex(i => i.name === key || i.widget?.name === key);
         const widget = (node.widgets || []).find(w => w.name === key);
+        const here = widget ? [{ node, widget }] : [];
         const linkId = index >= 0 ? node.inputs[index].link : null;
-        if (linkId != null) {
-            const link = graph.getLink?.(linkId) ?? graph.links?.get?.(linkId) ?? graph.links?.[linkId];
-            if (!link) return undefined;
-            // A value that comes in through the edge of a subgraph is set on the subgraph node.
-            if (path.length > 1 && String(link.origin_id) === '-10') {
-                const name = graph.inputs?.[link.origin_slot]?.name;
-                const outer = path.slice(0, -1), parent = outer[outer.length - 1];
-                const slot = (parent.node.inputs || []).find(i => i.name === name);
-                if (slot?.link != null) return modeOf(outer, name);
-                const own = (parent.node.widgets || []).find(w => w.name === name);
-                return widgetMode(parent.node, own) ?? widgetMode(node, widget);
-            }
-            const origin = graph.getNodeById(link.origin_id);
-            if (origin?.type === 'PrimitiveNode') return widgetMode(origin, origin.widgets?.[0]);
-            if (origin?.type === 'Reroute' && origin.inputs?.[0]) {
-                return modeOf([...path.slice(0, -1), { node: origin, graph }], origin.inputs[0].name);
-            }
-            return undefined;
+        if (linkId == null) return here;
+        const link = graph.getLink?.(linkId) ?? graph.links?.get?.(linkId) ?? graph.links?.[linkId];
+        if (!link) return [];
+        // A value that comes in through the edge of a subgraph is set on the subgraph node.
+        if (path.length > 1 && String(link.origin_id) === '-10') {
+            const name = graph.inputs?.[link.origin_slot]?.name;
+            const outer = widgetsOf(path.slice(0, -1), name);
+            const slot = (path[path.length - 2].node.inputs || []).find(i => i.name === name);
+            return slot?.link != null ? outer : [...outer, ...here];
         }
-        if (!widget) return undefined;
-        const mode = widgetMode(node, widget);
-        if (mode) return mode;
+        const origin = graph.getNodeById(link.origin_id);
+        if (origin?.type === 'PrimitiveNode' && origin.widgets?.[0]) {
+            return [{ node: origin, widget: origin.widgets[0] }, ...here];
+        }
+        if (origin?.type === 'Reroute' && origin.inputs?.[0]) {
+            return widgetsOf([...path.slice(0, -1), { node: origin, graph }], origin.inputs[0].name);
+        }
+        return [];
+    };
+
+    const savedValue = ({ widget }) => saved.has(widget) ? saved.get(widget) : widget.value;
+
+    const modeOf = (path, key) => {
+        const widgets = widgetsOf(path, key);
+        if (!widgets.length) return undefined;
+        for (const { node, widget } of widgets) {
+            const mode = widgetMode(node, widget);
+            if (mode) return mode;
+            if (node.type === 'PrimitiveNode') break; // Its value rules, whatever the other end is set to.
+        }
         // Some extensions drop the control and use -1, -2 and -3 instead. Any other value stays.
         if (!isSeed(key)) return undefined;
-        return { '-1': 'randomize', '-2': 'increment', '-3': 'decrement' }[String(saved.get(widget) ?? widget.value)] ?? 'fixed';
+        return { '-1': 'randomize', '-2': 'increment', '-3': 'decrement' }[String(savedValue(widgets[0]))] ?? 'fixed';
+    };
+
+    // The node and the subgraph nodes around it for an id of the converted graph, such as '12:9'.
+    const pathOf = (id) => {
+        const path = [];
+        let graph = window.app.graph;
+        for (const part of id.split(':')) {
+            const node = graph?.getNodeById(part) ?? graph?.getNodeById(Number(part));
+            if (!node) return null;
+            path.push({ node, graph });
+            graph = node.subgraph;
+        }
+        return path;
+    };
+
+    // "%KSampler.seed%" names a node the way the web app looks it up: by its search name, then by its title.
+    const referencesIn = (text, paths) => {
+        const refs = {};
+        for (const [, name] of text.matchAll(/%([^%]+)%/g)) {
+            const parts = name.split('.');
+            if (parts.length !== 2) continue;
+            const hit = paths.find(p => p.node.properties?.['Node name for S&R'] === parts[0])
+                ?? paths.find(p => p.node.title === parts[0]);
+            if (hit) refs[name] = [hit.id, parts[1]];
+        }
+        return refs;
+    };
+
+    // Texts that the web app writes anew for every run, as they were written. Only those that came out different.
+    const readSourceText = (output) => {
+        const found = {};
+        const paths = Object.keys(output).map(id => ({ id, path: pathOf(id) })).filter(p => p.path)
+            .map(p => ({ ...p, node: p.path[p.path.length - 1].node }));
+        for (const { id, path } of paths) {
+            for (const [key, value] of Object.entries(output[id].inputs || {})) {
+                if (typeof value !== 'string') continue;
+                try {
+                    const widgets = widgetsOf(path, key);
+                    const text = widgets.length ? savedValue(widgets[0]) : undefined;
+                    if (typeof text !== 'string' || text === value) continue;
+                    const picks = widgets.some(w => w.widget.dynamicPrompts) && /[{}\\]|\/\/|\/\*/.test(text);
+                    // A primitive fills in names only when it is told to, and does so before words are picked.
+                    const first = widgets[0].node;
+                    const fills = /%[^%]+%/.test(text) && (first.type === 'PrimitiveNode'
+                        ? !!first.properties?.['Run widget replace on values'] : !picks);
+                    if (!picks && !fills) continue;
+                    const entry = { value: text, kind: picks ? (fills ? 'names+choices' : 'choices') : 'names' };
+                    const refs = fills ? referencesIn(text, paths) : {};
+                    if (Object.keys(refs).length) entry.refs = refs;
+                    (found[id] ??= {})[key] = entry;
+                } catch (e) {
+                    console.warn('[comfy-portal-endpoint] No source text for node', id, e);
+                }
+            }
+        }
+        return found;
     };
 
     const readSeedControl = (output) => {
         const found = {};
         for (const [id, item] of Object.entries(output)) {
             try {
-                const path = [];
-                let graph = window.app.graph;
-                for (const part of id.split(':')) {
-                    const node = graph?.getNodeById(part) ?? graph?.getNodeById(Number(part));
-                    if (!node) break;
-                    path.push({ node, graph });
-                    graph = node.subgraph;
-                }
-                if (path.length !== id.split(':').length) continue;
+                const path = pathOf(id);
+                if (!path) continue;
                 for (const [key, value] of Object.entries(item.inputs || {})) {
                     if (!Number.isInteger(value)) continue;
                     const mode = modeOf(path, key);
@@ -113,12 +172,13 @@ CONVERT_JS = """async (workflowData) => {
 
     try {
         let output;
-        let seedControl = {};
+        let seedControl = {}, sourceText = {};
         if (window.app?.loadGraphData && window.app?.graphToPrompt) {
             await window.app.loadGraphData(workflowData);
             try { remember(window.app.graph); } catch (e) { /* the values are read later then */ }
             output = await withBroadcastLinks((await window.app.graphToPrompt()).output);
             seedControl = readSeedControl(output);
+            try { sourceText = readSourceText(output); } catch (e) { /* the converted texts are enough */ }
         } else {
             const graph = new window.LGraph();
             graph.configure(workflowData, false);
@@ -141,7 +201,7 @@ CONVERT_JS = """async (workflowData) => {
             };
         }
 
-        return { success: true, workflow: output, seed_control: seedControl };
+        return { success: true, workflow: output, seed_control: seedControl, source_text: sourceText };
     } catch (e) {
         return { success: false, error: e.message || String(e) };
     }
@@ -442,8 +502,8 @@ class HeadlessBrowserManager:
             workflow_data: The workflow JSON data in UI format.
 
         Returns:
-            ``{"workflow": …}`` in API format, plus an optional ``seed_control``:
-            ``{node_id: {input: "fixed" | "increment" | "decrement" | "randomize"}}``.
+            ``{"workflow": …}`` in API format, plus the optional ``seed_control``
+            and ``source_text`` (see the README).
 
         Raises:
             RuntimeError: If browser is not available or conversion fails.
@@ -529,8 +589,9 @@ class HeadlessBrowserManager:
 
         data = {"workflow": result["workflow"]}
         # Optional: left out when there is nothing to say, so callers must not depend on it.
-        if result.get("seed_control"):
-            data["seed_control"] = result["seed_control"]
+        for key in ("seed_control", "source_text"):
+            if result.get(key):
+                data[key] = result[key]
         return data
 
 

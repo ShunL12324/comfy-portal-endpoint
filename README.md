@@ -112,6 +112,25 @@ don't know it can ignore it, and a client must not expect an entry for every see
 
 Keys are the node ids and input names of `workflow`. Values are `fixed`, `increment`, `decrement` or `randomize`.
 
+`data` can also hold `source_text`: texts that the web app writes anew for every run, as they were written. `workflow`
+still holds the text of this one conversion. Only texts that came out different are listed, and only when the web app
+would have changed them. Optional, like `seed_control`.
+
+```json
+"source_text": {
+  "6": { "text": { "value": "a {red|blue} hat", "kind": "choices" } },
+  "12:9": { "filename_prefix": {
+    "value": "%date:yyyy-MM-dd%/%KSampler.seed%", "kind": "names",
+    "refs": { "KSampler.seed": ["3", "seed"] } } }
+}
+```
+
+| `kind` | What to do before a run |
+|--------|-------------------------|
+| `choices` | Pick one of `{a\|b}`, also nested. `\{`, `\|` and `\}` stand for themselves, `//` and `/* */` comments go |
+| `names` | Fill in `%date:format%` with the current time, and `%node.input%` with the value of the input that `refs` gives as `[node id, input]`, with `/ ? < > \ : * \| "` and control characters turned into `_`. Leave anything else as it is |
+| `names+choices` | First `names`, then `choices` |
+
 First request ~5–15s (cold start). Subsequent ~1–2s.
 
 ### `GET /cpe/workflow/get-and-convert`
@@ -155,6 +174,7 @@ First request takes ~5–15s (browser cold start). Subsequent requests ~1–2s.
 ### v1.3.0
 - Keep the links that [Use Everywhere](https://github.com/chrisgoringe/cg-use-everywhere) broadcasts. They were missing from converted workflows, so runs were refused
 - Report the "control after generate" setting of every seed in the optional `seed_control` field
+- Report texts with `{a|b}` choices, dates and `%node.input%` names as they were written, in the optional `source_text` field. `workflow` holds one pick, so clients repeated it in every run
 - Report the `converter` revision with the list of workflows, so that clients know when to convert a workflow again
 - Report disk capacity over `/cpe/system/storage`
 
