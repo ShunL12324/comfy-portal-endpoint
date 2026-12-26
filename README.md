@@ -131,6 +131,40 @@ would have changed them. Optional, like `seed_control`.
 | `names` | Fill in `%date:format%` with the current time, and `%node.input%` with the value of the input that `refs` gives as `[node id, input]`, with `/ ? < > \ : * \| "` and control characters turned into `_`. Leave anything else as it is |
 | `names+choices` | First `names`, then `choices` |
 
+Nodes that are muted or bypassed are not in `workflow`: it is what the web app sends, and it is ready to run. `data` can
+also hold `off`, which describes them, so that a client can offer to turn them on. Optional, like `seed_control`.
+
+```json
+"off": {
+  "modes": { "8": "bypass", "10": "mute" },
+  "nodes": { "8": { "class_type": "LoraLoader", "inputs": {}, "_meta": {} }, "10:7": {}, "10:9": {} },
+  "links": { "5": { "model": ["8", 0] } },
+  "values": { "2": { "text": "a cabin" } },
+  "ports": { "8": { "inputs": [["MODEL", ["1", 0]], ["COMBO", null]], "outputs": [["MODEL", ["8", 0]]] } }
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `modes` | The nodes and subgraphs that are off, and how: `mute` or `bypass`. A subgraph is listed with its own id, the nodes in it are in `nodes` as `10:7` |
+| `nodes` | Those nodes, in the form of `workflow`, with their links as if everything were on |
+| `links` | Inputs of nodes in `workflow` that lead to one of them once everything is on |
+| `values` | What an input holds itself, for when nothing comes in through its link |
+| `ports` | Inputs and outputs of what is bypassed, in the order of the web page, as `[type, link]`. For an output, `link` is how others refer to it |
+
+`workflow` with `nodes` and `links` put in is the graph with everything on. To run it with some of it off, follow each link
+into a part that is off, by the outermost of its ids that is off. A muted part gives nothing: the input falls back to
+`values`, or goes. A bypassed part hands on one of its inputs: the one in the same place as the output, if its type fits
+both the output and the input that asks. Otherwise the first of exactly the type that is asked for, otherwise the first
+that fits both. Go on from there. Never run a node of `nodes` that is off.
+
+`data` can also hold `groups`: the groups of the web page with their nodes, also those that are off. A node is listed in the
+innermost group around it, and a subgraph with its own id.
+
+```json
+"groups": [{ "id": "group-1", "title": "Upscale", "node_ids": ["8", "10"], "color": "#3f789e" }]
+```
+
 First request ~5–15s (cold start). Subsequent ~1–2s.
 
 ### `GET /cpe/workflow/get-and-convert`
@@ -175,6 +209,8 @@ First request takes ~5–15s (browser cold start). Subsequent requests ~1–2s.
 - Keep the links that [Use Everywhere](https://github.com/chrisgoringe/cg-use-everywhere) broadcasts. They were missing from converted workflows, so runs were refused
 - Report the "control after generate" setting of every seed in the optional `seed_control` field
 - Report texts with `{a|b}` choices, dates and `%node.input%` names as they were written, in the optional `source_text` field. `workflow` holds one pick, so clients repeated it in every run
+- Report nodes that are muted or bypassed in the optional `off` field, so that clients can turn them on. `workflow` stays without them
+- Report the groups of the web page in the optional `groups` field
 - Report the `converter` revision with the list of workflows, so that clients know when to convert a workflow again
 - Report disk capacity over `/cpe/system/storage`
 

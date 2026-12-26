@@ -11,7 +11,8 @@ logger = get_logger()
 
 # Raise this whenever the same workflow file converts to something else than before. Clients that
 # keep converted workflows compare it with the number they stored and convert them again once.
-# 1 (never reported): up to v1.2.1. 2: Use Everywhere links, seed_control and source_text.
+# 1 (never reported): up to v1.2.1. 2: Use Everywhere links, seed_control,
+# source_text, off and groups.
 CONVERTER = 2
 
 # Runs inside the ComfyUI page. Converts a workflow and reads what the web app would do to every
@@ -170,15 +171,212 @@ CONVERT_JS = r"""async (workflowData) => {
         return found;
     };
 
+    const MUTE = 2, BYPASS = 4;
+    const isLink = (value) => Array.isArray(value) && value.length === 2 && typeof value[1] === 'number';
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    const isKnown = (node) => !!window.LiteGraph?.registered_node_types?.[node.type];
+
+    // Every node with its id in the converted graph. A subgraph is listed before what it holds.
+    const everyNode = function* (graph, prefix = [], path = []) {
+        for (const node of graph?._nodes || graph?.nodes || []) {
+            const here = [...path, { node, graph }];
+            const ids = [...prefix, node.id];
+            yield { id: ids.join(':'), node, path: here };
+            if (node.subgraph) yield* everyNode(node.subgraph, ids, here);
+        }
+    };
+
+    // The output that feeds an input once everything is on, as [id, slot].
+    const sourceOf = (path, slot, depth = 0) => {
+        const { node, graph } = path[path.length - 1];
+        const linkId = node?.inputs?.[slot]?.link;
+        if (linkId == null || depth > 200) return null;
+        const link = graph.getLink?.(linkId) ?? graph.links?.get?.(linkId) ?? graph.links?.[linkId];
+        if (!link) return null;
+        if (path.length > 1 && String(link.origin_id) === '-10') {
+            return sourceOf(path.slice(0, -1), link.origin_slot, depth + 1);
+        }
+        const origin = graph.getNodeById(link.origin_id);
+        return origin ? outputOf([...path.slice(0, -1), { node: origin, graph }], link.origin_slot, depth + 1) : null;
+    };
+    const outputOf = (path, slot, depth = 0) => {
+        const { node, graph } = path[path.length - 1];
+        if (depth > 200) return null;
+        if (node.subgraph) {
+            const inner = node.resolveSubgraphOutputLink?.(slot);
+            return inner?.outputNode
+                ? outputOf([...path, { node: inner.outputNode, graph: node.subgraph }], inner.link.origin_slot, depth + 1)
+                : null;
+        }
+        if (node.isVirtualNode) {
+            if (node.mode === MUTE) return null;
+            const other = node.resolveVirtualOutput?.(slot);
+            if (other) {
+                const at = [...everyNode(window.app.graph)].find(n => n.node === other.node);
+                return at ? outputOf(at.path, other.slot, depth + 1) : null;
+            }
+            const link = node.getInputLink?.(slot);
+            const from = link && graph.getNodeById(link.origin_id);
+            return from ? outputOf([...path.slice(0, -1), { node: from, graph }], link.origin_slot, depth + 1)
+                : sourceOf(path, 0, depth + 1);
+        }
+        return [path.map(p => p.node.id).join(':'), slot];
+    };
+
+    const fits = (a, b) => !a || !b || a === '*' || b === '*' || String(a).toLowerCase().split(',')
+        .some(x => String(b).toLowerCase().split(',').includes(x));
+
+    // What a link becomes while `modes` are off: the rule of the web app for muted and bypassed nodes.
+    const throughOff = (link, type, modes, ports) => {
+        const seen = new Set();
+        while (link) {
+            const parts = link[0].split(':');
+            const key = parts.map((_, i) => parts.slice(0, i + 1).join(':')).find(k => modes[k]);
+            if (!key) return link;
+            const { inputs = [], outputs = [] } = ports[key] ?? {};
+            const slot = outputs.findIndex(([, from]) => same(from, link));
+            if (modes[key] === 'mute' || slot < 0 || seen.has(key + '/' + slot)) return null;
+            seen.add(key + '/' + slot);
+            const [made] = outputs[slot];
+            const ok = ([t]) => fits(t, made) && fits(t, type);
+            let pick = -1;
+            if (!type || type === '*') pick = inputs.length > slot ? slot : 0;
+            else if (inputs[slot] && ok(inputs[slot])) pick = slot;
+            else {
+                pick = inputs.findIndex(([t]) => t === type);
+                if (pick < 0) pick = inputs.findIndex(ok);
+            }
+            if (!inputs[pick]) return null;
+            [type, link] = inputs[pick];
+        }
+        return null;
+    };
+
+    // Nodes that are muted or bypassed are not part of a converted graph. This describes them on the side, so that a
+    // client can offer to turn them on: the graph is converted once more with everything on, and the difference is told.
+    const readOff = async (output) => {
+        const all = [...everyNode(window.app.graph)];
+        // A node that is not installed can't be turned on. One that only wires (Reroute, Anything Everywhere) keeps
+        // doing what it did: its links lead from and to other nodes, and nobody could tell which were its own.
+        const units = all.filter(({ node }) =>
+            [MUTE, BYPASS].includes(node.mode) && (node.subgraph || (!node.isVirtualNode && isKnown(node)
+                && !/^(Anything Everywhere|Seed Everywhere$|Prompts Everywhere$)/.test(node.comfyClass || node.type))));
+        if (!units.length) return null;
+        const before = new Map(units.map(({ node }) => [node, node.mode]));
+        const modes = Object.fromEntries(units.map(({ id, node }) => [id, node.mode === MUTE ? 'mute' : 'bypass']));
+        const off = { modes, nodes: {}, links: {}, values: {}, ports: {} };
+        let full;
+        try {
+            for (const node of before.keys()) node.mode = 0;
+            full = await withBroadcastLinks((await window.app.graphToPrompt()).output);
+            const places = new Map(all.map(n => [n.id, n]));
+            for (const { id, node, path } of units) {
+                if (modes[id] !== 'bypass') continue;
+                off.ports[id] = {
+                    inputs: (node.inputs || []).map((input, i) => [String(input.type ?? '*'),
+                        node.subgraph ? sourceOf(path, i)
+                            : isLink(full[id]?.inputs?.[input.name]) ? full[id].inputs[input.name] : null]),
+                    outputs: (node.outputs || []).map((o, i) => [String(o.type ?? '*'), outputOf(path, i)]),
+                };
+            }
+            const isOff = (id) => id.split(':').some((_, i, parts) => modes[parts.slice(0, i + 1).join(':')]);
+            for (const [id, item] of Object.entries(full)) {
+                if (!output[id] && (!item.class_type || !isOff(id))) continue;
+                const node = places.get(id)?.node;
+                const kept = output[id]?.inputs;
+                for (const [key, link] of Object.entries(item.inputs || {})) {
+                    if (!isLink(link) || !isOff(link[0])) continue;
+                    if (kept) {
+                        // Told only when the rule leads back to what the web app sends now.
+                        const type = node?.inputs?.find(i => i.name === key)?.type;
+                        const now = throughOff(link, type, modes, off.ports);
+                        if (!same(now, isLink(kept[key]) ? kept[key] : null)) continue;
+                        (off.links[id] ??= {})[key] = link;
+                    }
+                    // What the input holds itself, for when nothing comes in.
+                    const widget = node?.widgets?.find(w => w.name === key && w.options?.serialize !== false);
+                    const value = kept && key in kept && !isLink(kept[key]) ? kept[key]
+                        : widget && !Array.isArray(widget.value) ? widget.value : undefined;
+                    if (value != null) (off.values[id] ??= {})[key] = value;
+                }
+                if (!output[id]) off.nodes[id] = item;
+            }
+        } finally {
+            for (const [node, mode] of before) node.mode = mode;
+        }
+        // A unit of which nothing came through has nothing to turn on.
+        const ids = Object.keys(off.nodes);
+        for (const key of Object.keys(modes)) {
+            if (ids.some(id => id === key || id.startsWith(key + ':'))) continue;
+            delete modes[key];
+            delete off.ports[key];
+        }
+        if (!ids.length) return null;
+        for (const key of ['links', 'values', 'ports']) if (!Object.keys(off[key]).length) delete off[key];
+        return off;
+    };
+
+    // The groups of the web page. A node is listed in the innermost one; a subgraph with its own id.
+    const readGroups = (ids) => {
+        const found = [];
+        const isUsed = (id) => ids.some(other => other === id || other.startsWith(id + ':'));
+        const read = (graph, prefix) => {
+            const groups = [...(graph?._groups || graph?.groups || [])];
+            for (const group of groups) group.recomputeInsideNodes?.();
+            const area = (group) => (group.size?.[0] ?? 0) * (group.size?.[1] ?? 0);
+            const nodesOf = new Map(groups.map(g => [g, [...(g._nodes || g.nodes || [])]]));
+            const owner = new Map();
+            for (const group of [...groups].sort((a, b) => area(a) - area(b))) {
+                for (const node of nodesOf.get(group)) if (!owner.has(node)) owner.set(node, group);
+            }
+            groups.forEach((group, index) => {
+                const members = nodesOf.get(group).filter(n => owner.get(n) === group)
+                    .map(n => [...prefix, n.id].join(':')).filter(isUsed);
+                const title = String(group.title ?? '').trim();
+                if (!members.length || !title) return;
+                const entry = { id: [...prefix, 'group-' + (group.id > 0 ? group.id : 'n' + index)].join(':'), title, node_ids: members };
+                if (typeof group.color === 'string' && group.color) entry.color = group.color;
+                found.push(entry);
+            });
+            for (const node of graph?._nodes || graph?.nodes || []) {
+                if (node.subgraph) read(node.subgraph, [...prefix, node.id]);
+            }
+        };
+        read(window.app.graph, []);
+        return found;
+    };
+
     try {
         let output;
-        let seedControl = {}, sourceText = {};
+        let seedControl = {}, sourceText = {}, off = null, groups = [];
         if (window.app?.loadGraphData && window.app?.graphToPrompt) {
             await window.app.loadGraphData(workflowData);
             try { remember(window.app.graph); } catch (e) { /* the values are read later then */ }
             output = await withBroadcastLinks((await window.app.graphToPrompt()).output);
+            // Last of all, for it converts the graph again. The result above is settled by then.
+            const settled = JSON.stringify(output);
             seedControl = readSeedControl(output);
             try { sourceText = readSourceText(output); } catch (e) { /* the converted texts are enough */ }
+            try {
+                off = await readOff(output);
+                if (off) {
+                    const more = readSeedControl(off.nodes);
+                    const texts = readSourceText({ ...off.nodes, ...output });
+                    for (const id of Object.keys(off.nodes)) {
+                        if (more[id]) seedControl[id] = more[id];
+                        if (texts[id]) sourceText[id] = texts[id];
+                    }
+                }
+            } catch (e) {
+                off = null;
+                console.warn('[comfy-portal-endpoint] Nodes that are off are left out:', e);
+            }
+            try {
+                groups = readGroups([...Object.keys(output), ...Object.keys(off?.nodes ?? {})]);
+            } catch (e) {
+                console.warn('[comfy-portal-endpoint] Groups are left out:', e);
+            }
+            output = JSON.parse(settled);
         } else {
             const graph = new window.LGraph();
             graph.configure(workflowData, false);
@@ -201,7 +399,7 @@ CONVERT_JS = r"""async (workflowData) => {
             };
         }
 
-        return { success: true, workflow: output, seed_control: seedControl, source_text: sourceText };
+        return { success: true, workflow: output, seed_control: seedControl, source_text: sourceText, off, groups };
     } catch (e) {
         return { success: false, error: e.message || String(e) };
     }
@@ -502,8 +700,8 @@ class HeadlessBrowserManager:
             workflow_data: The workflow JSON data in UI format.
 
         Returns:
-            ``{"workflow": …}`` in API format, plus the optional ``seed_control``
-            and ``source_text`` (see the README).
+            ``{"workflow": …}`` in API format, plus the optional ``seed_control``,
+            ``source_text``, ``off`` and ``groups`` (see the README).
 
         Raises:
             RuntimeError: If browser is not available or conversion fails.
@@ -589,7 +787,7 @@ class HeadlessBrowserManager:
 
         data = {"workflow": result["workflow"]}
         # Optional: left out when there is nothing to say, so callers must not depend on it.
-        for key in ("seed_control", "source_text"):
+        for key in ("seed_control", "source_text", "off", "groups"):
             if result.get(key):
                 data[key] = result[key]
         return data
