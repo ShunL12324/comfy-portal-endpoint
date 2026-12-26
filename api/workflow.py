@@ -4,6 +4,7 @@ import time
 from ..logger import get_logger
 from ..browser import CONVERTER, get_browser_manager
 import os
+import re
 import glob
 import json
 
@@ -11,6 +12,36 @@ import json
 logger = get_logger()
 # Get the PromptServer instance
 server = PromptServer.instance
+
+
+def _workflow_dir():
+    """The userdata/workflows directory, created if it is not there."""
+    # Go up to the ComfyUI root
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
+    workflow_dir = os.path.join(root, "user", "default", "workflows")
+    os.makedirs(workflow_dir, exist_ok=True)
+    return workflow_dir
+
+
+def _workflow_path(workflow_dir, filename):
+    """The full path of a workflow file, for a name that came with a request.
+
+    Subfolders are fine. Anything that could lead out of the directory is refused, with the
+    rules of Windows on every system: both slashes separate, and drives count as absolute.
+    """
+    if not isinstance(filename, str) or not filename or "\0" in filename:
+        raise ValueError("Invalid filename path")
+    if filename[0] in "/\\" or re.match(r"[A-Za-z]:", filename) or (os.name == "nt" and ":" in filename):
+        raise ValueError("Invalid filename path")
+    # Windows ignores dots and spaces at the end of a name, so ".. " is a parent directory too
+    if any(part not in ("", ".") and not part.strip(". ") for part in re.split(r"[/\\]", filename)):
+        raise ValueError("Invalid filename path")
+
+    root = os.path.abspath(workflow_dir)
+    file_path = os.path.abspath(os.path.join(root, filename.replace("/", os.sep)))
+    if os.path.commonpath([root, file_path]) != root or file_path == root:
+        raise ValueError("Invalid filename path")
+    return file_path
 
 
 @server.routes.post("/cpe/workflow/convert")
@@ -56,12 +87,7 @@ async def convert_json(request):
 async def list_workflows(request):
     """List all available workflows from the userdata/workflows directory"""
     try:
-        # Get user directory path - go up one more level to reach ComfyUI root
-        user_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))), "user")
-        workflow_dir = os.path.join(user_dir, "default", "workflows")
-
-        # Create directory if not exists
-        os.makedirs(workflow_dir, exist_ok=True)
+        workflow_dir = _workflow_dir()
 
         # Get all json files recursively
         pattern = os.path.join(glob.escape(workflow_dir), '**', '*.json')
@@ -111,19 +137,17 @@ async def save_workflow(request):
             raise ValueError("Invalid JSON in workflow field")
 
         # Get workflow name from request or generate one
-        workflow_name = data.get("name", f"workflow_{int(time.time())}.json")
+        workflow_name = data.get("name") or f"workflow_{int(time.time())}.json"
+        if not isinstance(workflow_name, str):
+            raise ValueError("name must be a string")
         if not workflow_name.endswith('.json'):
             workflow_name += '.json'
 
-        # Get user directory path
-        user_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))), "user")
-        workflow_dir = os.path.join(user_dir, "default", "workflows")
-
-        # Create directory if not exists
-        os.makedirs(workflow_dir, exist_ok=True)
+        workflow_dir = _workflow_dir()
 
         # Save workflow file
-        file_path = os.path.join(workflow_dir, workflow_name)
+        file_path = _workflow_path(workflow_dir, workflow_name)
+        os.makedirs(os.path.dirname(file_path), exist_ok=True)
         with open(file_path, 'w', encoding='utf-8') as f:
             f.write(workflow_str)
 
@@ -157,14 +181,7 @@ async def get_workflow(request):
         if not filename:
             raise ValueError("filename query parameter is required")
 
-        # Get user directory path
-        user_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))), "user")
-        workflow_dir = os.path.join(user_dir, "default", "workflows")
-
-        # Ensure the path is secure and within the workflows directory
-        file_path = os.path.join(workflow_dir, filename.replace('/', os.sep))
-        if not os.path.normpath(file_path).startswith(os.path.normpath(workflow_dir)):
-            raise ValueError("Invalid filename path")
+        file_path = _workflow_path(_workflow_dir(), filename)
 
         # Check if file exists
         if not os.path.isfile(file_path):
@@ -207,14 +224,7 @@ async def get_and_convert_workflow(request):
         if not filename:
             raise ValueError("filename query parameter is required")
 
-        # Get user directory path
-        user_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))), "user")
-        workflow_dir = os.path.join(user_dir, "default", "workflows")
-
-        # Ensure the path is secure and within the workflows directory
-        file_path = os.path.join(workflow_dir, filename.replace('/', os.sep))
-        if not os.path.normpath(file_path).startswith(os.path.normpath(workflow_dir)):
-            raise ValueError("Invalid filename path")
+        file_path = _workflow_path(_workflow_dir(), filename)
 
         # Check if file exists
         if not os.path.isfile(file_path):
@@ -277,6 +287,8 @@ async def health_check(request):
         status_info = {
             "status": manager.status.value,
         }
+        if manager.missing:
+            status_info["missing"] = manager.missing
         if manager.error_message:
             status_info["error"] = manager.error_message
 

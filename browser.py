@@ -5,6 +5,7 @@ import os
 import signal
 from typing import Optional, Any, List
 
+from . import setup_browser
 from .logger import get_logger
 
 logger = get_logger()
@@ -365,7 +366,7 @@ CONVERT_JS = r"""async (workflowData) => {
         const found = [];
         const seen = new Set();
         for (const { node } of everyNode(window.app.graph)) {
-            const kind = /^Fast Groups (Muter|Bypasser) \(rgthree\)$/.exec(node.type)?.[1];
+            const kind = String(node.type).match(/^Fast Groups (Muter|Bypasser) \(rgthree\)$/)?.[1];
             if (!kind || seen.has(node)) continue;
             seen.add(node);
             const { matchColors, matchTitle, showAllGraphs, toggleRestriction } = node.properties ?? {};
@@ -472,6 +473,7 @@ class HeadlessBrowserManager:
     def __init__(self, pool_size: int = DEFAULT_POOL_SIZE):
         self._status: BrowserStatus = BrowserStatus.NOT_INITIALIZED
         self._error_message: Optional[str] = None
+        self._missing: Optional[str] = None
         self._playwright = None
         self._browser = None
         self._driver_pid: Optional[int] = None
@@ -497,6 +499,18 @@ class HeadlessBrowserManager:
     @property
     def error_message(self) -> Optional[str]:
         return self._error_message
+
+    @property
+    def missing(self) -> Optional[str]:
+        """What has to be installed before anything can be converted, as far as known."""
+        return self._missing
+
+    def set_missing(self, missing: Optional[str]) -> None:
+        """Remember what is missing. The next conversion looks again, so installing it is enough."""
+        self._missing = missing
+        if missing:
+            self._status = BrowserStatus.NOT_INSTALLED
+            self._error_message = setup_browser.how_to_fix(missing)
 
     def _get_comfyui_url(self) -> str:
         """Get the ComfyUI server URL from PromptServer instance."""
@@ -595,8 +609,7 @@ class HeadlessBrowserManager:
             try:
                 from playwright.async_api import async_playwright
             except ImportError:
-                self._status = BrowserStatus.NOT_INSTALLED
-                self._error_message = "Playwright is not installed. Run: pip install playwright"
+                self.set_missing(setup_browser.PLAYWRIGHT)
                 logger.error(self._error_message)
                 raise RuntimeError(self._error_message)
 
@@ -650,6 +663,7 @@ class HeadlessBrowserManager:
                 logger.info("ComfyUI node types registered: %d types loaded", node_count)
 
                 self._status = BrowserStatus.READY
+                self._missing = None
                 logger.info(
                     "Headless browser initialized with %d pages, ready for workflow conversion",
                     self._pool_size,
@@ -658,6 +672,9 @@ class HeadlessBrowserManager:
             except Exception as e:
                 self._status = BrowserStatus.ERROR
                 self._error_message = f"Failed to initialize headless browser: {str(e)}"
+                # Playwright's driver says nothing about why it can't start. The check at startup did.
+                known = self._missing if "Connection closed while reading from the driver" in str(e) else None
+                self.set_missing(setup_browser.missing_from_message(str(e)) or known)
                 logger.error(self._error_message)
                 # Clean up partial initialization
                 await self._cleanup()

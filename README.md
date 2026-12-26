@@ -1,6 +1,6 @@
 # ComfyUI Portal Endpoint
 
-[![Version](https://img.shields.io/badge/version-1.2.0-blue.svg)](https://github.com/ShunL12324/comfy-portal-endpoint/releases)
+[![Version](https://img.shields.io/badge/version-1.3.1-blue.svg)](https://github.com/ShunL12324/comfy-portal-endpoint/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![ComfyUI](https://img.shields.io/badge/ComfyUI-Extension-green.svg)](https://github.com/comfyanonymous/ComfyUI)
 
@@ -13,11 +13,24 @@ Conversion runs in a **headless Chromium browser** (via [Playwright](https://pla
 ```bash
 cd ComfyUI/custom_nodes
 git clone https://github.com/ShunL12324/comfy-portal-endpoint
+pip install -r comfy-portal-endpoint/requirements.txt
 ```
 
-Or search **comfy-portal-endpoint** in ComfyUI Manager.
+Use the `pip` of the Python that runs ComfyUI.
 
-Restart ComfyUI — the extension auto-installs all dependencies (Playwright, Chromium, system libs on Linux) on first startup.
+Or search **comfy-portal-endpoint** in ComfyUI Manager, which installs the Python package as well.
+
+Restart ComfyUI. On first startup the extension downloads the Chromium browser of Playwright, which can take a few minutes.
+It installs no Python packages and no system packages.
+
+On Linux, Chromium also needs some system libraries. If they are missing, the first conversion
+fails, and its answer, the log and `/cpe/health` say so. Install them once, as root, with the Python that runs ComfyUI:
+
+```bash
+python -m playwright install-deps chromium
+```
+
+Small Docker images can lack `libatomic1` as well, which Playwright itself needs. Install that one first with `apt-get`.
 
 ## API
 
@@ -39,6 +52,10 @@ Returns headless browser status: `not_installed` | `not_initialized` | `initiali
 ```json
 { "status": "success", "browser": { "status": "ready" } }
 ```
+
+When something has to be installed first, `status` is `not_installed`, `missing` names it (`playwright`, `chromium` or
+`system_libraries`), and `error` holds the command to run. Everything but the conversion works without it. The next
+conversion looks again. Only a new Playwright needs a restart of ComfyUI.
 
 ### `GET /cpe/workflow/list`
 
@@ -72,7 +89,7 @@ before. A client that keeps converted workflows can convert them again when it d
 | Field | Required | Description |
 |-------|----------|-------------|
 | `workflow` | Yes | Workflow JSON as string |
-| `name` | No | Filename (auto-generated if omitted) |
+| `name` | No | Filename (auto-generated if omitted), relative to the workflows directory. Subfolders are created. A name that leads out of the directory gets a `400` |
 
 ### `POST /cpe/workflow/convert`
 
@@ -206,9 +223,9 @@ First request takes ~5–15s (browser cold start). Subsequent requests ~1–2s.
 
 | Issue | Fix |
 |-------|-----|
-| `503` on convert | `pip install playwright && python -m playwright install chromium` |
-| Linux: missing `.so` libs | `sudo python -m playwright install-deps` |
-| Docker: browser won't launch | Add `RUN playwright install-deps chromium` to Dockerfile |
+| `503` on convert | Open `/cpe/health`: `error` says what is missing and the command to install it |
+| Linux: missing `.so` libs | As root: `python -m playwright install-deps chromium` |
+| Docker: browser won't launch | Add `RUN python -m playwright install --with-deps chromium` to the Dockerfile |
 | `error` in `/cpe/health` | Auto-recovers on next request. Check logs for details |
 
 ## Known Limitations
@@ -216,6 +233,13 @@ First request takes ~5–15s (browser cold start). Subsequent requests ~1–2s.
 - Not compatible with [ComfyUI-Login](https://github.com/liusida/ComfyUI-Login) or any extension that blocks/intercepts the ComfyUI frontend from loading. The headless browser needs full access to the frontend to perform workflow conversion. This is expected behavior and we have no plans to address it.
 
 ## Changelog
+
+### v1.3.1
+- Stop installing Python packages at startup. Playwright comes from `requirements.txt`, which ComfyUI Manager installs
+- Stop installing system packages on Linux at startup. When they are missing, a refused conversion, the log and `/cpe/health` give the command
+- Report what is missing in the `missing` field of `/cpe/health`
+- Refuse names that lead out of the workflows directory in `save`, `get` and `get-and-convert`
+- Save into subfolders that don't exist yet
 
 ### v1.3.0
 - Keep the links that [Use Everywhere](https://github.com/chrisgoringe/cg-use-everywhere) broadcasts. They were missing from converted workflows, so runs were refused
