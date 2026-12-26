@@ -9,6 +9,139 @@ from .logger import get_logger
 
 logger = get_logger()
 
+# Runs inside the ComfyUI page. Converts a workflow and reads what the web app would do to every
+# seed after a run. Nothing in here may turn a workflow that used to convert into a failure.
+CONVERT_JS = """async (workflowData) => {
+    const MODES = ['fixed', 'increment', 'decrement', 'randomize'];
+
+    // "Use Everywhere" adds its broadcast links only while the web app queues a run, so a plain
+    // graphToPrompt() leaves those inputs empty. It offers its own call for everybody else.
+    const withBroadcastLinks = async (plain) => {
+        if (typeof window.app.ue_modified_prompt !== 'function') return plain;
+        try {
+            const full = (await window.app.ue_modified_prompt())?.output;
+            const complete = full && Object.entries(plain).every(
+                ([id, node]) => full[id]?.class_type === node.class_type
+                    && Object.keys(node.inputs || {}).every(key => key in (full[id].inputs || {}))
+            );
+            return complete ? full : plain;
+        } catch (e) {
+            console.warn('[comfy-portal-endpoint] Use Everywhere links skipped:', e);
+            return plain;
+        }
+    };
+
+    // The value of every seed as it was saved. Some extensions replace -1 while the graph is converted.
+    const saved = new Map();
+    const remember = (graph, seen = new Set()) => {
+        if (!graph || seen.has(graph)) return;
+        seen.add(graph);
+        for (const node of graph._nodes || graph.nodes || []) {
+            for (const widget of node.widgets || []) if (isSeed(widget.name)) saved.set(widget, widget.value);
+            remember(node.subgraph, seen);
+        }
+    };
+
+    const isSeed = (key) => ['seed', 'noise_seed'].includes(String(key).split('.').pop());
+
+    // A control that an extension took off the node (rgthree, Efficiency) stays linked but does nothing.
+    const widgetMode = (node, widget) =>
+        widget?.linkedWidgets?.find(linked => MODES.includes(linked?.value) && node.widgets?.includes(linked))?.value;
+
+    // `path` holds the node and the subgraph nodes around it, the outermost first.
+    const modeOf = (path, key) => {
+        const { node, graph } = path[path.length - 1];
+        const index = (node.inputs || []).findIndex(i => i.name === key || i.widget?.name === key);
+        const widget = (node.widgets || []).find(w => w.name === key);
+        const linkId = index >= 0 ? node.inputs[index].link : null;
+        if (linkId != null) {
+            const link = graph.getLink?.(linkId) ?? graph.links?.get?.(linkId) ?? graph.links?.[linkId];
+            if (!link) return undefined;
+            // A value that comes in through the edge of a subgraph is set on the subgraph node.
+            if (path.length > 1 && String(link.origin_id) === '-10') {
+                const name = graph.inputs?.[link.origin_slot]?.name;
+                const outer = path.slice(0, -1), parent = outer[outer.length - 1];
+                const slot = (parent.node.inputs || []).find(i => i.name === name);
+                if (slot?.link != null) return modeOf(outer, name);
+                const own = (parent.node.widgets || []).find(w => w.name === name);
+                return widgetMode(parent.node, own) ?? widgetMode(node, widget);
+            }
+            const origin = graph.getNodeById(link.origin_id);
+            if (origin?.type === 'PrimitiveNode') return widgetMode(origin, origin.widgets?.[0]);
+            if (origin?.type === 'Reroute' && origin.inputs?.[0]) {
+                return modeOf([...path.slice(0, -1), { node: origin, graph }], origin.inputs[0].name);
+            }
+            return undefined;
+        }
+        if (!widget) return undefined;
+        const mode = widgetMode(node, widget);
+        if (mode) return mode;
+        // Some extensions drop the control and use -1, -2 and -3 instead. Any other value stays.
+        if (!isSeed(key)) return undefined;
+        return { '-1': 'randomize', '-2': 'increment', '-3': 'decrement' }[String(saved.get(widget) ?? widget.value)] ?? 'fixed';
+    };
+
+    const readSeedControl = (output) => {
+        const found = {};
+        for (const [id, item] of Object.entries(output)) {
+            try {
+                const path = [];
+                let graph = window.app.graph;
+                for (const part of id.split(':')) {
+                    const node = graph?.getNodeById(part) ?? graph?.getNodeById(Number(part));
+                    if (!node) break;
+                    path.push({ node, graph });
+                    graph = node.subgraph;
+                }
+                if (path.length !== id.split(':').length) continue;
+                for (const [key, value] of Object.entries(item.inputs || {})) {
+                    if (!Number.isInteger(value)) continue;
+                    const mode = modeOf(path, key);
+                    if (mode) (found[id] ??= {})[key] = mode;
+                }
+            } catch (e) {
+                console.warn('[comfy-portal-endpoint] No seed setting for node', id, e);
+            }
+        }
+        return found;
+    };
+
+    try {
+        let output;
+        let seedControl = {};
+        if (window.app?.loadGraphData && window.app?.graphToPrompt) {
+            await window.app.loadGraphData(workflowData);
+            try { remember(window.app.graph); } catch (e) { /* the values are read later then */ }
+            output = await withBroadcastLinks((await window.app.graphToPrompt()).output);
+            seedControl = readSeedControl(output);
+        } else {
+            const graph = new window.LGraph();
+            graph.configure(workflowData, false);
+            output = (await window.__cpe_graphToPrompt(graph)).output;
+        }
+
+        // The failure this guards against returned a *different*
+        // workflow rather than an error, which the caller has no way
+        // to notice. Every emitted node must trace back to a node in
+        // the input ('114:77' is subgraph node 77 inside node 114).
+        const known = new Set((workflowData.nodes || []).map(n => String(n.id)));
+        const foreign = Object.keys(output).filter(
+            id => !known.has(String(id).split(':')[0])
+        );
+        if (foreign.length) {
+            return {
+                success: false,
+                error: 'Converted graph does not match the requested workflow'
+                     + ' (unexpected nodes: ' + foreign.slice(0, 5).join(', ') + ')',
+            };
+        }
+
+        return { success: true, workflow: output, seed_control: seedControl };
+    } catch (e) {
+        return { success: false, error: e.message || String(e) };
+    }
+}"""
+
 # Default number of pages in the pool
 DEFAULT_POOL_SIZE = 2
 
@@ -304,7 +437,8 @@ class HeadlessBrowserManager:
             workflow_data: The workflow JSON data in UI format.
 
         Returns:
-            The converted workflow in API format.
+            ``{"workflow": …}`` in API format, plus an optional ``seed_control``:
+            ``{node_id: {input: "fixed" | "increment" | "decrement" | "randomize"}}``.
 
         Raises:
             RuntimeError: If browser is not available or conversion fails.
@@ -381,46 +515,18 @@ class HeadlessBrowserManager:
         await self._wait_for_comfyui_ready(page)
 
         result = await page.evaluate(
-            """async (workflowData) => {
-                try {
-                    let output;
-                    if (window.app?.loadGraphData && window.app?.graphToPrompt) {
-                        await window.app.loadGraphData(workflowData);
-                        output = (await window.app.graphToPrompt()).output;
-                    } else {
-                        const graph = new window.LGraph();
-                        graph.configure(workflowData, false);
-                        output = (await window.__cpe_graphToPrompt(graph)).output;
-                    }
-
-                    // The failure this guards against returned a *different*
-                    // workflow rather than an error, which the caller has no way
-                    // to notice. Every emitted node must trace back to a node in
-                    // the input ('114:77' is subgraph node 77 inside node 114).
-                    const known = new Set((workflowData.nodes || []).map(n => String(n.id)));
-                    const foreign = Object.keys(output).filter(
-                        id => !known.has(String(id).split(':')[0])
-                    );
-                    if (foreign.length) {
-                        return {
-                            success: false,
-                            error: 'Converted graph does not match the requested workflow'
-                                 + ' (unexpected nodes: ' + foreign.slice(0, 5).join(', ') + ')',
-                        };
-                    }
-
-                    return { success: true, workflow: output };
-                } catch (e) {
-                    return { success: false, error: e.message || String(e) };
-                }
-            }""",
+            CONVERT_JS,
             workflow_data,
         )
 
         if not result.get("success"):
             raise RuntimeError(f"JS conversion error: {result.get('error', 'Unknown error')}")
 
-        return result["workflow"]
+        data = {"workflow": result["workflow"]}
+        # Optional: left out when there is nothing to say, so callers must not depend on it.
+        if result.get("seed_control"):
+            data["seed_control"] = result["seed_control"]
+        return data
 
 
 # Singleton instance

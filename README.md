@@ -95,6 +95,19 @@ Post the workflow JSON object directly as the request body.
 }
 ```
 
+`data` can also hold `seed_control`: what the web app does to a number after each run, read from its
+"control after generate" setting. It is optional and left out when there is nothing to report. Clients that
+don't know it can ignore it, and a client must not expect an entry for every seed.
+
+```json
+"seed_control": {
+  "3": { "seed": "randomize" },
+  "6:2": { "noise_seed": "fixed" }
+}
+```
+
+Keys are the node ids and input names of `workflow`. Values are `fixed`, `increment`, `decrement` or `randomize`.
+
 First request ~5–15s (cold start). Subsequent ~1–2s.
 
 ### `GET /cpe/workflow/get-and-convert`
@@ -134,6 +147,10 @@ First request takes ~5–15s (browser cold start). Subsequent requests ~1–2s.
 - Not compatible with [ComfyUI-Login](https://github.com/liusida/ComfyUI-Login) or any extension that blocks/intercepts the ComfyUI frontend from loading. The headless browser needs full access to the frontend to perform workflow conversion. This is expected behavior and we have no plans to address it.
 
 ## Changelog
+
+### Unreleased
+- Keep the links that [Use Everywhere](https://github.com/chrisgoringe/cg-use-everywhere) broadcasts. They were missing from converted workflows, so runs were refused
+- Report the "control after generate" setting of every seed in the optional `seed_control` field
 
 ### v1.2.1
 - Use ComfyUI native `app.loadGraphData` + `app.graphToPrompt` for workflow conversion so subgraph workflows expand correctly (fixes `class_type: null` / UNKNOWN_NODE in Comfy Portal)

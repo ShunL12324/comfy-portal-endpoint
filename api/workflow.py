@@ -27,7 +27,7 @@ async def convert_json(request):
         return web.json_response({
             "status": "success",
             "message": "Workflow converted successfully",
-            "data": {"workflow": result}
+            "data": result
         })
 
     except ValueError as e:
@@ -243,7 +243,7 @@ async def get_and_convert_workflow(request):
             "status": "success",
             "message": "Workflow converted successfully",
             "filename": filename,
-            "data": {"workflow": result}
+            "data": result
         })
 
     except ValueError as e:
