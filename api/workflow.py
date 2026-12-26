@@ -2,7 +2,7 @@ from aiohttp import web
 from server import PromptServer
 import time
 from ..logger import get_logger
-from ..browser import get_browser_manager
+from ..browser import CONVERTER, get_browser_manager
 import os
 import glob
 import json
@@ -76,6 +76,7 @@ async def list_workflows(request):
 
         return web.json_response({
             "status": "success",
+            "converter": CONVERTER,
             "workflows": workflow_files
         })
 

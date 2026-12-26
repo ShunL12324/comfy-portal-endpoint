@@ -9,6 +9,11 @@ from .logger import get_logger
 
 logger = get_logger()
 
+# Raise this whenever the same workflow file converts to something else than before. Clients that
+# keep converted workflows compare it with the number they stored and convert them again once.
+# 1 (never reported): up to v1.2.1. 2: Use Everywhere links and seed_control.
+CONVERTER = 2
+
 # Runs inside the ComfyUI page. Converts a workflow and reads what the web app would do to every
 # seed after a run. Nothing in here may turn a workflow that used to convert into a failure.
 CONVERT_JS = """async (workflowData) => {

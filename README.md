@@ -44,9 +44,13 @@ Returns headless browser status: `not_installed` | `not_initialized` | `initiali
 
 Lists all `.json` files in `user/default/workflows/`.
 
+The answer also holds `converter`, a number that goes up when the same file would convert to something else than
+before. A client that keeps converted workflows can convert them again when it does. Versions before 1.3.0 don't send it.
+
 ```json
 {
   "status": "success",
+  "converter": 2,
   "workflows": [
     { "filename": "my_workflow.json", "size": 4096, "modified": 1706000000.0 }
   ]
@@ -148,9 +152,11 @@ First request takes ~5–15s (browser cold start). Subsequent requests ~1–2s.
 
 ## Changelog
 
-### Unreleased
+### v1.3.0
 - Keep the links that [Use Everywhere](https://github.com/chrisgoringe/cg-use-everywhere) broadcasts. They were missing from converted workflows, so runs were refused
 - Report the "control after generate" setting of every seed in the optional `seed_control` field
+- Report the `converter` revision with the list of workflows, so that clients know when to convert a workflow again
+- Report disk capacity over `/cpe/system/storage`
 
 ### v1.2.1
 - Use ComfyUI native `app.loadGraphData` + `app.graphToPrompt` for workflow conversion so subgraph workflows expand correctly (fixes `class_type: null` / UNKNOWN_NODE in Comfy Portal)
